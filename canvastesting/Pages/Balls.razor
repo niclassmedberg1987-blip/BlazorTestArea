@@ -1,0 +1,221 @@
+@page "/balls"
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>Balls</PageTitle>
+
+<h1>Balls</h1>
+
+<p>A simple game: 20 balls move around the canvas, each with its own speed and direction. They bounce off the walls and off each other (perfectly elastic collisions, so kinetic energy is conserved). Positions update every 20 ms.</p>
+
+<canvas id="ballsCanvas" width="600" height="400" style="border:1px solid #ccc;"></canvas>
+
+<div class="mt-3">
+    <p><strong>Sum of all velocities (speed):</strong> @totalSpeed.ToString("F2") m/s</p>
+    <p><strong>Total kinetic energy (m = 1 kg):</strong> @totalKineticEnergy.ToString("F2") J</p>
+</div>
+
+@code {
+    private const int CanvasWidth = 600;
+    private const int CanvasHeight = 400;
+    private const int BallCount = 40;
+    private const double Radius = 3;
+    private const double Restitution = 1.0; // 1 => perfectly elastic (kinetic energy is conserved)
+
+    private IJSObjectReference? module;
+    private PeriodicTimer? timer;
+    private Task? loop;
+    private readonly CancellationTokenSource cts = new();
+    private readonly Ball[] balls = new Ball[BallCount];
+
+    private double totalSpeed;
+    private double totalKineticEnergy;
+
+    protected override void OnInitialized()
+    {
+        var rng = new Random();
+        for (int i = 0; i < BallCount; i++)
+        {
+            double angle = rng.NextDouble() * 2 * Math.PI;
+            double speed = 10 + rng.NextDouble() * 30; // pixels per tick
+
+            // Spread hues evenly around the color wheel so every ball is a distinct color.
+            double hue = i * 360.0 / BallCount;
+
+            balls[i] = new Ball
+            {
+                X = Radius + rng.NextDouble() * (CanvasWidth - 2 * Radius),
+                Y = Radius + rng.NextDouble() * (CanvasHeight - 2 * Radius),
+                Vx = Math.Cos(angle) * speed,
+                Vy = Math.Sin(angle) * speed,
+                Color = $"hsl({hue:F0}, 80%, 50%)"
+            };
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/balls.js");
+            loop = RunLoopAsync(cts.Token);
+        }
+    }
+
+    private async Task RunLoopAsync(CancellationToken token)
+    {
+        timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                UpdatePositions();
+                UpdateMetrics();
+                if (module is not null)
+                {
+                    await module.InvokeVoidAsync("drawBalls", "ballsCanvas", balls);
+                }
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void UpdatePositions()
+    {
+        foreach (var b in balls)
+        {
+            b.X += b.Vx;
+            b.Y += b.Vy;
+
+            if (b.X - Radius <= 0)
+            {
+                b.X = Radius;
+                b.Vx = -b.Vx;
+            }
+            else if (b.X + Radius >= CanvasWidth)
+            {
+                b.X = CanvasWidth - Radius;
+                b.Vx = -b.Vx;
+            }
+
+            if (b.Y - Radius <= 0)
+            {
+                b.Y = Radius;
+                b.Vy = -b.Vy;
+            }
+            else if (b.Y + Radius >= CanvasHeight)
+            {
+                b.Y = CanvasHeight - Radius;
+                b.Vy = -b.Vy;
+            }
+        }
+
+        ResolveCollisions();
+    }
+
+    private void ResolveCollisions()
+    {
+        for (int i = 0; i < balls.Length; i++)
+        {
+            for (int j = i + 1; j < balls.Length; j++)
+            {
+                var a = balls[i];
+                var b = balls[j];
+
+                double dx = b.X - a.X;
+                double dy = b.Y - a.Y;
+                double distSq = dx * dx + dy * dy;
+                double minDist = 2 * Radius;
+
+                if (distSq <= 0 || distSq >= minDist * minDist)
+                {
+                    continue;
+                }
+
+                double dist = Math.Sqrt(distSq);
+
+                // Collision normal (unit vector from a to b).
+                double nx = dx / dist;
+                double ny = dy / dist;
+
+                // Separate the balls so they no longer overlap (equal mass => split evenly).
+                double overlap = minDist - dist;
+                double sep = overlap / 2;
+                a.X -= nx * sep;
+                a.Y -= ny * sep;
+                b.X += nx * sep;
+                b.Y += ny * sep;
+
+                // Relative velocity along the normal.
+                double rvx = b.Vx - a.Vx;
+                double rvy = b.Vy - a.Vy;
+                double velAlongNormal = rvx * nx + rvy * ny;
+
+                // Balls are separating already; no impulse needed.
+                if (velAlongNormal > 0)
+                {
+                    continue;
+                }
+
+                // Impulse magnitude for equal masses with restitution coefficient.
+                double impulse = -(1 + Restitution) * velAlongNormal / 2;
+
+                a.Vx -= impulse * nx;
+                a.Vy -= impulse * ny;
+                b.Vx += impulse * nx;
+                b.Vy += impulse * ny;
+            }
+        }
+    }
+
+    private void UpdateMetrics()
+    {
+        double speedSum = 0;
+        double energySum = 0;
+        foreach (var b in balls)
+        {
+            double speed = Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy);
+            speedSum += speed;
+            energySum += 0.5 * 1.0 * speed * speed; // KE = 1/2 * m * v^2, m = 1 kg
+        }
+
+        totalSpeed = speedSum;
+        totalKineticEnergy = energySum;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        cts.Cancel();
+        timer?.Dispose();
+
+        if (loop is not null)
+        {
+            try
+            {
+                await loop;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        if (module is not null)
+        {
+            await module.DisposeAsync();
+        }
+
+        cts.Dispose();
+    }
+
+    private sealed class Ball
+    {
+        public double X { get; set; }
+        public double Y { get; set; }
+        public double Vx { get; set; }
+        public double Vy { get; set; }
+        public string Color { get; set; } = "red";
+    }
+}

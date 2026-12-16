@@ -1,0 +1,468 @@
+@page "/balls2"
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>Balls2</PageTitle>
+
+<h1>Balls2</h1>
+
+<p>A 20 px vertical divider toggles on a fixed cycle: 10 seconds present, 10 seconds absent. When it appears it is placed at the x-position that maximizes the difference between the two sides' average per-ball kinetic energy, requiring at least 30% of the balls on each side. Only one divider exists at a time.</p>
+
+<canvas id="balls2Canvas" width="600" height="400" style="border:1px solid #ccc;"></canvas>
+
+<div class="mt-3">
+    <p><strong>Sum of all velocities (speed):</strong> @totalSpeed.ToString("F2") m/s</p>
+    <p><strong>Average speed of all balls:</strong> @averageSpeed.ToString("F2") m/s</p>
+    <p><strong>Total kinetic energy (m = 1 kg):</strong> @totalKineticEnergy.ToString("F2") J</p>
+    <p><strong>Time slices in last frame:</strong> @sliceCount</p>
+    <p><strong>Average kinetic energy (left of divider):</strong> @(dividerActive ? leftAvgEnergy.ToString("F2") + " J" : "n/a")</p>
+    <p><strong>Average kinetic energy (right of divider):</strong> @(dividerActive ? rightAvgEnergy.ToString("F2") + " J" : "n/a")</p>
+</div>
+
+@code {
+    private const int CanvasWidth = 600;
+    private const int CanvasHeight = 400;
+    private const int BallCount = 40;
+    private const double Radius = 3;
+    private const double Restitution = 1.0; // 1 => perfectly elastic (kinetic energy is conserved)
+
+    // A vertical 20 px divider that toggles on a fixed 10 s on / 10 s off cycle.
+    // When placed it goes to the x-position that maximizes the difference between
+    // the two sides' average kinetic energy, subject to each side holding at least
+    // 30% of the balls. Only one divider exists at a time.
+    private const double DividerWidth = 20;
+    private const double DividerOnMs = 10000;
+    private const double DividerOffMs = 10000;
+    private const double MinSideFraction = 0.30; // each side must hold >= 30% of the balls
+
+    private bool dividerActive;
+    private double dividerLeft;
+    private double dividerRight;
+    private double dividerRemainingMs;
+    private double dividerOffRemainingMs = DividerOffMs;
+
+    private IJSObjectReference? module;
+    private PeriodicTimer? timer;
+    private Task? loop;
+    private readonly CancellationTokenSource cts = new();
+    private readonly Ball[] balls = new Ball[BallCount];
+
+    private double totalSpeed;
+    private double averageSpeed;
+    private double totalKineticEnergy;
+    private double leftAvgEnergy;
+    private double rightAvgEnergy;
+    private int sliceCount;
+
+    protected override void OnInitialized()
+    {
+        var rng = new Random();
+        for (int i = 0; i < BallCount; i++)
+        {
+            double angle = rng.NextDouble() * 2 * Math.PI;
+            double speed = 10 + rng.NextDouble() * 30; // pixels per tick
+
+            // Spread hues evenly around the color wheel so every ball is a distinct color.
+            double hue = i * 360.0 / BallCount;
+
+            balls[i] = new Ball
+            {
+                X = Radius + rng.NextDouble() * (CanvasWidth - 2 * Radius),
+                Y = Radius + rng.NextDouble() * (CanvasHeight - 2 * Radius),
+                Vx = Math.Cos(angle) * speed,
+                Vy = Math.Sin(angle) * speed,
+                Color = $"hsl({hue:F0}, 80%, 50%)"
+            };
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/balls.js");
+            loop = RunLoopAsync(cts.Token);
+        }
+    }
+
+    private async Task RunLoopAsync(CancellationToken token)
+    {
+        timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                UpdateDivider();
+
+                AdvanceFrame(1.0);
+                UpdateMetrics();
+                if (module is not null)
+                {
+                    await module.InvokeVoidAsync("drawBalls", "balls2Canvas", balls,
+                        dividerActive ? new { x = dividerLeft, y = 0.0, width = DividerWidth, height = (double)CanvasHeight } : null);
+                }
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    // Drives the fixed 10 s on / 10 s off cycle. During the off phase it counts
+    // down; when the off time elapses it places the divider at the best position
+    // (retrying each frame until a valid placement exists). During the on phase it
+    // counts down and then removes the divider, restarting the off timer.
+    private void UpdateDivider()
+    {
+        if (dividerActive)
+        {
+            dividerRemainingMs -= 20;
+            if (dividerRemainingMs <= 0)
+            {
+                dividerActive = false;
+                dividerOffRemainingMs = DividerOffMs;
+            }
+            return;
+        }
+
+        dividerOffRemainingMs -= 20;
+        if (dividerOffRemainingMs > 0)
+        {
+            return;
+        }
+
+        if (TryFindDividerPlacement(out double left))
+        {
+            dividerLeft = left;
+            dividerRight = left + DividerWidth;
+            dividerActive = true;
+            dividerRemainingMs = DividerOnMs;
+        }
+        // else: no valid split this frame; keep the off timer at/below zero and
+        // retry on the next frame until a placement is found.
+    }
+
+    // Scans candidate x positions and returns the one that maximizes the absolute
+    // difference between the two sides' average per-ball kinetic energy, requiring
+    // each side to hold at least 30% of the balls (and no ball straddling the slab).
+    private bool TryFindDividerPlacement(out double left)
+    {
+        int minPerSide = (int)Math.Ceiling(BallCount * MinSideFraction);
+        double bestDiff = -1;
+        double bestX = 0;
+        bool found = false;
+
+        for (double x = Radius; x + DividerWidth <= CanvasWidth - Radius; x += 2)
+        {
+            double right = x + DividerWidth;
+            int leftCount = 0, rightCount = 0;
+            double keLeft = 0, keRight = 0;
+            bool straddle = false;
+
+            foreach (var b in balls)
+            {
+                double ke = 0.5 * (b.Vx * b.Vx + b.Vy * b.Vy); // m = 1 kg
+                if (b.X + Radius <= x)
+                {
+                    leftCount++;
+                    keLeft += ke;
+                }
+                else if (b.X - Radius >= right)
+                {
+                    rightCount++;
+                    keRight += ke;
+                }
+                else
+                {
+                    straddle = true; // a ball would overlap the slab
+                    break;
+                }
+            }
+
+            if (straddle || leftCount < minPerSide || rightCount < minPerSide)
+            {
+                continue;
+            }
+
+            double avgLeft = keLeft / leftCount;
+            double avgRight = keRight / rightCount;
+            double diff = Math.Abs(avgLeft - avgRight);
+
+            if (diff > bestDiff)
+            {
+                bestDiff = diff;
+                bestX = x;
+                found = true;
+            }
+        }
+
+        left = bestX;
+        return found;
+    }
+
+    // Advances the simulation by 'frameTime' ticks (1.0 == one 20 ms frame),
+    // but instead of a single blind step it walks event-to-event: it finds the
+    // time of the nearest collision (ball-ball or ball-wall), moves exactly up to
+    // that instant, resolves it, and repeats until the whole frame is consumed.
+    // This keeps collisions accurate even when balls move many radii per frame.
+    private void AdvanceFrame(double frameTime)
+    {
+        double remaining = frameTime;
+        const double eps = 1e-9;
+        int guard = 0;
+        int slices = 0;
+
+        while (remaining > eps && guard++ < 10000)
+        {
+            slices++;
+            double tEvent = remaining;
+            int pairA = -1, pairB = -1;
+            int wallBall = -1;
+            bool wallIsX = false;
+
+            // Earliest ball-ball collision.
+            double minDist = 2 * Radius;
+            for (int i = 0; i < balls.Length; i++)
+            {
+                for (int j = i + 1; j < balls.Length; j++)
+                {
+                    double t = PairCollisionTime(balls[i], balls[j], minDist);
+                    if (t >= 0 && t < tEvent)
+                    {
+                        tEvent = t;
+                        pairA = i;
+                        pairB = j;
+                        wallBall = -1;
+                    }
+                }
+            }
+
+            // Earliest ball-wall collision.
+            for (int i = 0; i < balls.Length; i++)
+            {
+                var b = balls[i];
+
+                if (b.Vx > 0)
+                {
+                    double t = (CanvasWidth - Radius - b.X) / b.Vx;
+                    if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = true; pairA = pairB = -1; }
+                }
+                else if (b.Vx < 0)
+                {
+                    double t = (Radius - b.X) / b.Vx;
+                    if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = true; pairA = pairB = -1; }
+                }
+
+                if (b.Vy > 0)
+                {
+                    double t = (CanvasHeight - Radius - b.Y) / b.Vy;
+                    if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = false; pairA = pairB = -1; }
+                }
+                else if (b.Vy < 0)
+                {
+                    double t = (Radius - b.Y) / b.Vy;
+                    if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = false; pairA = pairB = -1; }
+                }
+
+                // Vertical divider (a full-height 20 px slab) once it is active.
+                if (dividerActive)
+                {
+                    // Approaching the left face from the left side.
+                    if (b.Vx > 0 && b.X + Radius <= dividerLeft)
+                    {
+                        double t = (dividerLeft - Radius - b.X) / b.Vx;
+                        if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = true; pairA = pairB = -1; }
+                    }
+                    // Approaching the right face from the right side.
+                    else if (b.Vx < 0 && b.X - Radius >= dividerRight)
+                    {
+                        double t = (dividerRight + Radius - b.X) / b.Vx;
+                        if (t >= 0 && t < tEvent) { tEvent = t; wallBall = i; wallIsX = true; pairA = pairB = -1; }
+                    }
+                }
+            }
+
+            // Move every ball to the moment of the earliest event (or end of frame).
+            foreach (var b in balls)
+            {
+                b.X += b.Vx * tEvent;
+                b.Y += b.Vy * tEvent;
+            }
+            remaining -= tEvent;
+
+            // Resolve whatever happened at this instant.
+            if (pairA >= 0 && pairB >= 0)
+            {
+                ResolvePair(balls[pairA], balls[pairB]);
+            }
+            else if (wallBall >= 0)
+            {
+                var b = balls[wallBall];
+                if (wallIsX) b.Vx = -b.Vx;
+                else b.Vy = -b.Vy;
+            }
+            // else: no event within the remaining time; the frame is done.
+        }
+
+        sliceCount = slices;
+    }
+
+    // Time (in ticks) until two balls first touch, or -1 if they never do within
+    // the current trajectories (moving apart / no intersection).
+    private static double PairCollisionTime(Ball a, Ball b, double minDist)
+    {
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double dvx = b.Vx - a.Vx;
+        double dvy = b.Vy - a.Vy;
+
+        double aa = dvx * dvx + dvy * dvy;
+        if (aa <= 1e-12)
+        {
+            return -1; // no relative motion
+        }
+
+        double bb = 2 * (dx * dvx + dy * dvy);
+        if (bb >= 0)
+        {
+            return -1; // moving apart (or tangential)
+        }
+
+        double cc = dx * dx + dy * dy - minDist * minDist;
+        double disc = bb * bb - 4 * aa * cc;
+        if (disc < 0)
+        {
+            return -1; // paths never bring them within contact distance
+        }
+
+        double t = (-bb - Math.Sqrt(disc)) / (2 * aa);
+        return t < 0 ? 0 : t; // clamp tiny negatives from balls already touching
+    }
+
+    // Applies the elastic (or restitution-scaled) impulse for two equal-mass balls
+    // that are exactly in contact.
+    private void ResolvePair(Ball a, Ball b)
+    {
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (dist <= 0)
+        {
+            return;
+        }
+
+        double nx = dx / dist;
+        double ny = dy / dist;
+
+        double rvx = b.Vx - a.Vx;
+        double rvy = b.Vy - a.Vy;
+        double velAlongNormal = rvx * nx + rvy * ny;
+
+        if (velAlongNormal > 0)
+        {
+            return; // already separating
+        }
+
+        double impulse = -(1 + Restitution) * velAlongNormal / 2;
+
+        a.Vx -= impulse * nx;
+        a.Vy -= impulse * ny;
+        b.Vx += impulse * nx;
+        b.Vy += impulse * ny;
+    }
+
+    private void UpdateMetrics()
+    {
+        double speedSum = 0;
+        double energySum = 0;
+        foreach (var b in balls)
+        {
+            double speed = Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy);
+            speedSum += speed;
+            energySum += 0.5 * 1.0 * speed * speed; // KE = 1/2 * m * v^2, m = 1 kg
+            b.Color = SpeedToColor(speed);
+        }
+
+        totalSpeed = speedSum;
+        averageSpeed = balls.Length > 0 ? speedSum / balls.Length : 0;
+        totalKineticEnergy = energySum;
+
+        UpdateSideEnergies();
+    }
+
+    // Average per-ball kinetic energy on each side of the divider (only meaningful
+    // while the divider is active). Balls overlapping the slab are ignored.
+    private void UpdateSideEnergies()
+    {
+        if (!dividerActive)
+        {
+            leftAvgEnergy = 0;
+            rightAvgEnergy = 0;
+            return;
+        }
+
+        int leftCount = 0, rightCount = 0;
+        double keLeft = 0, keRight = 0;
+
+        foreach (var b in balls)
+        {
+            double ke = 0.5 * (b.Vx * b.Vx + b.Vy * b.Vy); // m = 1 kg
+            if (b.X <= dividerLeft)
+            {
+                leftCount++;
+                keLeft += ke;
+            }
+            else if (b.X >= dividerRight)
+            {
+                rightCount++;
+                keRight += ke;
+            }
+        }
+
+        leftAvgEnergy = leftCount > 0 ? keLeft / leftCount : 0;
+        rightAvgEnergy = rightCount > 0 ? keRight / rightCount : 0;
+    }
+
+    // Green at 0, red at (or above) 40 units/s, linearly interpolated in between.
+    private static string SpeedToColor(double speed)
+    {
+        double t = Math.Clamp(speed / 40.0, 0.0, 1.0);
+        int r = (int)Math.Round(255 * t);
+        int g = (int)Math.Round(255 * (1 - t));
+        return $"rgb({r}, {g}, 0)";
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        cts.Cancel();
+        timer?.Dispose();
+
+        if (loop is not null)
+        {
+            try
+            {
+                await loop;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        if (module is not null)
+        {
+            await module.DisposeAsync();
+        }
+
+        cts.Dispose();
+    }
+
+    private sealed class Ball
+    {
+        public double X { get; set; }
+        public double Y { get; set; }
+        public double Vx { get; set; }
+        public double Vy { get; set; }
+        public string Color { get; set; } = "red";
+    }
+}
